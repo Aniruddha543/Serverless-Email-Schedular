@@ -1,0 +1,1 @@
+# No extra runtime dependencies: boto3 is included in the AWS Lambda Python runtime.

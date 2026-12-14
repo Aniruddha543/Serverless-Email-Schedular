@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Serverless Email Scheduler - API Gateway (HTTP API), AWS Lambda, Amazon DynamoDB,
+  Amazon EventBridge Scheduler and Amazon SES.
+
+Parameters:
+  SenderEmail:
+    Type: String
+    Default: ""
+    Description: SES-verified "From" address. Required only when DryRun is false.
+  DryRun:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: When "true", emails are logged and marked SENT without calling SES.
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    MemorySize: 256
+    Timeout: 15
+    CodeUri: src/
+    Tracing: Active
+    Environment:
+      Variables:
+        TABLE_NAME: !Ref EmailsTable
+
+Resources:
+  EmailsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: id
+          KeyType: HASH
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+
+  EmailScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub "${AWS::StackName}-emails"
+
+  SenderFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: sender.handler
+      Description: Sends one scheduled email; invoked by EventBridge Scheduler.
+      Environment:
+        Variables:
+          DRY_RUN: !Ref DryRun
+          SENDER_EMAIL: !Ref SenderEmail
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EmailsTable
+        - Statement:
+            - Effect: Allow
+              Action: [ses:SendEmail, ses:SendRawEmail]
+              Resource: "*"
+
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: scheduler.amazonaws.com }
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: InvokeSender
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt SenderFunction.Arn
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      Handler: api.handler
+      Description: REST API and web UI for scheduling emails.
+      Environment:
+        Variables:
+          SCHEDULE_GROUP: !Ref EmailScheduleGroup
+          SENDER_FUNCTION_ARN: !GetAtt SenderFunction.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref EmailsTable
+        - Statement:
+            - Effect: Allow
+              Action: [scheduler:CreateSchedule, scheduler:DeleteSchedule, scheduler:GetSchedule]
+              Resource: !Sub "arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${EmailScheduleGroup}/*"
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SchedulerInvokeRole.Arn
+      Events:
+        Index:   { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /, Method: GET } }
+        Health:  { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /health, Method: GET } }
+        List:    { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /emails, Method: GET } }
+        Create:  { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: /emails, Method: POST } }
+        GetOne:  { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: "/emails/{id}", Method: GET } }
+        Cancel:  { Type: HttpApi, Properties: { ApiId: !Ref HttpApi, Path: "/emails/{id}", Method: DELETE } }
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins: ["*"]
+        AllowMethods: [GET, POST, DELETE, OPTIONS]
+        AllowHeaders: [Content-Type]
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 20
+        ThrottlingRateLimit: 10
+
+Outputs:
+  AppUrl:
+    Description: Open this URL in a browser for the web UI (the API lives under /emails).
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/"
+  EmailsTableName:
+    Value: !Ref EmailsTable
+  ScheduleGroupName:
+    Value: !Ref EmailScheduleGroup

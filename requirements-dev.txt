@@ -1,0 +1,4 @@
+boto3>=1.34
+moto[dynamodb,scheduler,ses]>=5.0
+pytest>=8.0
+cfn-lint>=1.0
